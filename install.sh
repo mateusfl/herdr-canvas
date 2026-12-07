@@ -8,6 +8,9 @@ set -euo pipefail
 #   ./install.sh              # copy files into ~/.config/herdr-app and ~/.agents
 #   ./install.sh --link       # symlink directly to this checkout (dev mode)
 #   ./install.sh --no-layout  # skip cloning/patching layout, tabs, and pane mods
+#   ./install.sh --headless   # install only the CLI and skills
+#   ./install.sh --desktop    # install the graphical integration
+#   ./install.sh --mod-name NAME --no-layout # install under a custom mod name
 
 REPO_URL="${HERDR_CANVAS_REPO:-https://github.com/mateusfl/herdr-canvas.git}"
 INSTALL_CACHE="${HERDR_CANVAS_HOME:-$HOME/.local/share/herdr-canvas}"
@@ -16,16 +19,21 @@ BIN_DIR="${HERDR_CANVAS_BIN_DIR:-$HOME/.local/bin}"
 AGENTS_SKILLS_DIR="${HERDR_CANVAS_SKILLS_DIR:-$HOME/.agents/skills}"
 LINK_MODE=0
 SKIP_LAYOUT=0
+INSTALL_MODE=auto
+MOD_NAME=canvas
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --link) LINK_MODE=1; shift ;;
     --no-layout) SKIP_LAYOUT=1; shift ;;
+    --headless) INSTALL_MODE=headless; shift ;;
+    --desktop) INSTALL_MODE=desktop; shift ;;
+    --mod-name) MOD_NAME="${2:?--mod-name requires a name}"; shift 2 ;;
     --app-home) HERDR_APP_HOME="$2"; shift 2 ;;
     --bin-dir) BIN_DIR="$2"; shift 2 ;;
     --repo) REPO_URL="$2"; shift 2 ;;
     -h|--help)
-      sed -n '3,12p' "$0"
+      sed -n '3,14p' "$0"
       exit 0
       ;;
     *)
@@ -40,6 +48,27 @@ ok()   { printf '\033[1;32m  ✓\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m  !\033[0m %s\n' "$*"; }
 
 command -v python3 >/dev/null 2>&1 || { echo "Error: python3 is required." >&2; exit 1; }
+[[ "$MOD_NAME" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "Error: invalid mod name: $MOD_NAME" >&2; exit 1; }
+
+# A desktop install can be upgraded with its window closed. A server with hc
+# but no herdr-app is headless even when the shell exports a display; a remote
+# shell can also have herdr-app installed without an active graphical session.
+if [[ "$INSTALL_MODE" == auto ]]; then
+  if command -v hc >/dev/null 2>&1; then
+    if ! command -v herdr-app >/dev/null 2>&1 || { [[ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] && [[ ! -S "$HERDR_APP_HOME/herdr-app.sock" ]]; }; then
+      INSTALL_MODE=headless
+    else
+      INSTALL_MODE=desktop
+    fi
+  else
+    INSTALL_MODE=desktop
+  fi
+fi
+if [[ "$MOD_NAME" != canvas && "$SKIP_LAYOUT" -eq 0 && "$INSTALL_MODE" != headless ]]; then
+  echo "Error: --mod-name requires --no-layout; update the layout to use the selected mod." >&2
+  exit 1
+fi
+info "Installation mode: $INSTALL_MODE (override with --headless or --desktop)"
 
 # Resolve source root: use local checkout when run from repo, else clone/pull.
 SCRIPT_DIR=""
@@ -61,21 +90,28 @@ else
   SRC_DIR="$INSTALL_CACHE"
 fi
 
-info "Installing Herdr Canvas mod -> $HERDR_APP_HOME/mods/canvas"
+if [[ "$INSTALL_MODE" == desktop ]]; then
+info "Installing Herdr Canvas mod -> $HERDR_APP_HOME/mods/$MOD_NAME"
 mkdir -p "$HERDR_APP_HOME/mods"
-TARGET_MOD="$HERDR_APP_HOME/mods/canvas"
+TARGET_MOD="$HERDR_APP_HOME/mods/$MOD_NAME"
 
 # Always install mod into a real directory so Herdr's inotify hot-reload triggers reliably.
 if [[ -L "$TARGET_MOD" ]]; then
   rm "$TARGET_MOD"
 fi
 mkdir -p "$TARGET_MOD"
-cp "$SRC_DIR"/mod/*.js "$SRC_DIR"/mod/*.py "$SRC_DIR"/mod/*.svg "$SRC_DIR/mod/mod.json" "$SRC_DIR/mod/jsconfig.json" "$TARGET_MOD/"
+cp "$SRC_DIR"/mod/*.js "$SRC_DIR"/mod/*.py "$SRC_DIR"/mod/*.sh "$SRC_DIR"/mod/*.applescript \
+  "$SRC_DIR"/mod/*.svg "$SRC_DIR/mod/mod.json" "$SRC_DIR/mod/jsconfig.json" "$TARGET_MOD/"
+cp "$SRC_DIR/skills/herdr-canvas/scripts/canvas_discovery.py" "$TARGET_MOD/"
+if [[ "$MOD_NAME" != canvas ]]; then
+  python3 "$SRC_DIR/scripts/rename_mod.py" "$TARGET_MOD" "$MOD_NAME"
+fi
 chmod +x "$TARGET_MOD/canvas_images.py"
 if [[ -f "$HERDR_APP_HOME/gpui-kit.d.ts" && ! -e "$TARGET_MOD/gpui-kit.d.ts" ]]; then
   cp "$HERDR_APP_HOME/gpui-kit.d.ts" "$TARGET_MOD/gpui-kit.d.ts"
 fi
 ok "Installed mod files into $TARGET_MOD"
+fi
 
 info "Installing herdr-canvas CLI and Agent Skills"
 mkdir -p "$AGENTS_SKILLS_DIR" "$BIN_DIR"
@@ -111,6 +147,11 @@ for slug in "${SKILL_SLUGS[@]}"; do
     ok "Symlinked skill '$slug' -> $skill_src"
   else
     cp -R "$skill_src" "$target_skill"
+    if [[ "$slug" == "herdr-canvas" ]]; then
+      mkdir -p "$target_skill/scripts"
+      cp "$SRC_DIR/mod/canvas_images.py" "$SRC_DIR/mod/canvas_clipboard.applescript" "$target_skill/scripts/"
+      chmod +x "$target_skill/scripts/canvas_images.py"
+    fi
     find "$target_skill" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
     find "$target_skill" -name "*.py[cod]" -type f -delete 2>/dev/null || true
     ok "Installed skill '$slug' into $target_skill"
@@ -121,6 +162,11 @@ PRIMARY_SKILL="$AGENTS_SKILLS_DIR/herdr-canvas"
 chmod +x "$PRIMARY_SKILL/scripts/canvas_cli.py"
 ln -sfn "$PRIMARY_SKILL/scripts/canvas_cli.py" "$BIN_DIR/herdr-canvas"
 ok "Linked CLI -> $BIN_DIR/herdr-canvas"
+
+# The graphical client may run on a different machine whose core has a
+# different PATH. Record the actual CLI path even for custom skill/bin roots.
+python3 "$PRIMARY_SKILL/scripts/canvas_discovery.py" --register "$PRIMARY_SKILL/scripts/canvas_cli.py"
+ok "Registered CLI location for remote discovery"
 
 # Link all bundled skills into installed agent roots (~/.claude, ~/.codex, ~/.gemini) if present.
 for agent_root in "$HOME/.claude" "$HOME/.codex" "$HOME/.gemini"; do
@@ -139,202 +185,19 @@ for agent_root in "$HOME/.claude" "$HOME/.codex" "$HOME/.gemini"; do
   fi
 done
 
-if [[ "$SKIP_LAYOUT" -eq 0 ]]; then
+if [[ "$INSTALL_MODE" == desktop && "$SKIP_LAYOUT" -eq 0 ]]; then
   info "Configuring Herdr layout & top-bar button (non-destructive clone)"
-  python3 - "$HERDR_APP_HOME" <<'PYEOF'
-import json
-import os
-import re
-import shutil
-import subprocess
-import sys
-from pathlib import Path
-
-app_home = Path(sys.argv[1])
-layouts_dir = app_home / "layouts"
-mods_dir = app_home / "mods"
-shared_path = app_home / "shared.json"
-
-if not layouts_dir.is_dir():
-    print("  ! Herdr layouts directory not found yet — open Herdr once and re-run install.sh.")
-    raise SystemExit(0)
-
-active_layout = "main"
-if shared_path.is_file():
-    try:
-        sh = json.loads(shared_path.read_text(encoding="utf-8"))
-        if isinstance(sh.get("layout"), str) and (layouts_dir / f"{sh['layout']}.json").is_file():
-            active_layout = sh["layout"]
-    except Exception:
-        pass
-
-layout_file = layouts_dir / f"{active_layout}.json"
-if not layout_file.is_file():
-    layout_file = layouts_dir / "main.json"
-    active_layout = "main"
-
-if not layout_file.is_file():
-    print("  ! No base layout found in ~/.config/herdr-app/layouts; skipping layout wiring.")
-    raise SystemExit(0)
-
-def has_canvas_mod(node) -> bool:
-    if isinstance(node, dict):
-        if node.get("content", {}).get("mod") == "canvas":
-            return True
-        for child in node.get("children") or []:
-            if has_canvas_mod(child):
-                return True
-    return False
-
-layout_data = json.loads(layout_file.read_text(encoding="utf-8"))
-if has_canvas_mod(layout_data):
-    print(f"  ✓ Active layout '{active_layout}' already includes the Canvas panel (left untouched).")
-    raise SystemExit(0)
-
-# 1. Clone shipped `tabs` -> `tabs-canvas` and add Canvas panel button.
-base_tabs = mods_dir / "tabs"
-tabs_canvas = mods_dir / "tabs-canvas"
-if base_tabs.is_dir():
-    shutil.copytree(base_tabs, tabs_canvas, dirs_exist_ok=True)
-    tabs_js_path = tabs_canvas / "main.js"
-    if tabs_js_path.is_file():
-        js = tabs_js_path.read_text(encoding="utf-8")
-        js = js.replace("mods/tabs/", "mods/tabs-canvas/")
-        if 'panelButton("canvas"' not in js:
-            js = re.sub(
-                r'const enabled = shared\("workspace\.panels"\) \?\? \["files", "changes"\];',
-                'const enabled = [...new Set([...(shared("workspace.panels") ?? ["files", "changes"]), "canvas"])];',
-                js,
-                count=1,
-            )
-            js = re.sub(
-                r'(\.when\(enabled\.includes\("changes"\),[^\n]+\))',
-                r'\1\n      .when(enabled.includes("canvas"), el => el.child(panelButton("canvas", "Canvas", "mods/canvas/canvas.svg")))',
-                js,
-                count=1,
-            )
-        tabs_js_path.write_text(js, encoding="utf-8")
-    print("  ✓ Created cloned tabs mod -> mods/tabs-canvas")
-
-# 2. Clone shipped `pane` -> `pane-canvas` with Canvas right-drag drop highlight.
-base_pane = mods_dir / "pane"
-pane_canvas = mods_dir / "pane-canvas"
-if base_pane.is_dir():
-    shutil.copytree(base_pane, pane_canvas, dirs_exist_ok=True)
-    pane_js_path = pane_canvas / "main.js"
-    if pane_js_path.is_file():
-        js = pane_js_path.read_text(encoding="utf-8")
-        js = js.replace("mods/pane/", "mods/pane-canvas/")
-        if "herdr.canvas.drag.v1" not in js:
-            js = js.replace(
-                'import { panes, props, run, theme, home, layout } from "herdr";',
-                'import { panes, props, run, theme, home, layout } from "herdr";\n\nconst DRAG_SYM = Symbol.for("herdr.canvas.drag.v1");',
-                1,
-            )
-            js = js.replace(
-                "init() { this.hovered = false; }",
-                "init() { this.hovered = false; this.dropTarget = false; this.dropCode = null; }",
-                1,
-            )
-            js = js.replace(
-                '.bg(t.background)',
-                '.bg(globalThis[DRAG_SYM]?.active && globalThis[DRAG_SYM]?.targetPane === pane ? t.selected : t.background)',
-                1,
-            )
-            js = js.replace(
-                '.border_color(t.border)',
-                '.border_color(globalThis[DRAG_SYM]?.active && globalThis[DRAG_SYM]?.targetPane === pane ? t.accent : t.border)',
-                1,
-            )
-            hook = """      .on_window_mouse_move((e, cx) => {
-        const d = globalThis[DRAG_SYM];
-        if (!d?.pending && !d?.active) {
-          if (this.dropTarget) { this.dropTarget = false; this.dropCode = null; cx.notify(); }
-          return;
-        }
-        const cur = this.me();
-        if (cur?.terminal && e.bounds) {
-          const lbl = cur.name || ((cur.program?.agent || cur.program?.shell) && cur.program.name) || cur.title || cur.terminal;
-          d.paneBounds.set(cur.pane, { x: e.bounds.x, y: e.bounds.y, width: e.bounds.width, height: e.bounds.height, pane: cur.pane, terminal: cur.terminal, tab: cur.tab, label: lbl });
-        }
-        if (!d.active) return;
-        const matched = Boolean(cur && d.targetPane === cur.pane);
-        const tag = d.kind === "skill" ? "skill" : d.code;
-        if (matched !== this.dropTarget || (matched && this.dropCode !== tag)) {
-          this.dropTarget = matched; this.dropCode = tag; cx.notify();
-        }
-      })
-      .on_window_mouse_up("right", (_e, cx) => { if (this.dropTarget) { this.dropTarget = false; this.dropCode = null; cx.notify(); } })
-      .on_window_mouse_up("left", (_e, cx) => { if (this.dropTarget) { this.dropTarget = false; this.dropCode = null; cx.notify(); } })
-      .on_click(() => run("pane.focus", { pane }))"""
-            js = js.replace('      .on_click(() => run("pane.focus", { pane }))', hook, 1)
-        pane_js_path.write_text(js, encoding="utf-8")
-    print("  ✓ Created cloned pane mod -> mods/pane-canvas")
-
-# 3. Create cloned layout `main-canvas.json` (or `<active>-canvas.json`).
-target_layout_name = f"{active_layout}-canvas" if not active_layout.endswith("-canvas") else active_layout
-target_layout_file = layouts_dir / f"{target_layout_name}.json"
-
-def patch_layout(node) -> None:
-    if not isinstance(node, dict):
-        return
-    if node.get("id") == "panel-body" and isinstance(node.get("children"), list):
-        if not any(ch.get("id") == "canvas" for ch in node["children"] if isinstance(ch, dict)):
-            node["children"].append({"id": "canvas", "type": "block", "content": {"mod": "canvas"}})
-    content = node.get("content")
-    if isinstance(content, dict):
-        if content.get("mod") == "tabs" and tabs_canvas.is_dir():
-            content["mod"] = "tabs-canvas"
-        pane_cfg = content.get("pane")
-        if isinstance(pane_cfg, dict):
-            hdr = pane_cfg.get("header")
-            if isinstance(hdr, dict) and isinstance(hdr.get("content"), dict):
-                if hdr["content"].get("mod") == "pane" and pane_canvas.is_dir():
-                    hdr["content"]["mod"] = "pane-canvas"
-    for child in node.get("children") or []:
-        patch_layout(child)
-
-patch_layout(layout_data)
-if "cloned_from" not in layout_data:
-    layout_data["cloned_from"] = {"name": active_layout}
-
-target_layout_file.write_text(json.dumps(layout_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-print(f"  ✓ Created layout -> layouts/{target_layout_name}.json")
-
-# 4. Activate the new layout if Herdr is running (else update view.json).
-activated = False
-if shutil.which("herdr-app") and (app_home / "herdr-app.sock").exists():
-    env = {**os.environ, "HERDR_APP_HOME": str(app_home)}
-    res = subprocess.run(
-        ["herdr-app", "do", "layout.use", json.dumps({"name": target_layout_name})],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-    )
-    if res.returncode == 0:
-        activated = True
-        print(f"  ✓ Switched running Herdr to layout '{target_layout_name}'")
-
-if not activated:
-    try:
-        sh = json.loads(shared_path.read_text(encoding="utf-8")) if shared_path.is_file() else {}
-        if not isinstance(sh, dict):
-            sh = {}
-        sh["layout"] = target_layout_name
-        shared_path.write_text(json.dumps(sh, ensure_ascii=False), encoding="utf-8")
-        print(f"  ✓ Set default layout to '{target_layout_name}' in shared.json")
-    except Exception:
-        print(f"  ! Select layout '{target_layout_name}' in Herdr's command palette (Ctrl+Shift+P).")
-PYEOF
+  python3 "$SRC_DIR/scripts/configure_layout.py" "$HERDR_APP_HOME"
 fi
 
-if command -v herdr-app >/dev/null 2>&1; then
+if [[ "$INSTALL_MODE" == desktop ]] && command -v herdr-app >/dev/null 2>&1; then
   info "Running herdr-app checks"
   herdr-app check "$TARGET_MOD"
-  if [[ -d "$HERDR_APP_HOME/mods/tabs-canvas" ]]; then
-    herdr-app check "$HERDR_APP_HOME/mods/tabs-canvas"
-  fi
+  for tabs_mod in tabs-canvas sheet-tabs-canvas; do
+    if [[ -d "$HERDR_APP_HOME/mods/$tabs_mod" ]]; then
+      herdr-app check "$HERDR_APP_HOME/mods/$tabs_mod"
+    fi
+  done
   if [[ -d "$HERDR_APP_HOME/mods/pane-canvas" ]]; then
     herdr-app check "$HERDR_APP_HOME/mods/pane-canvas"
   fi
@@ -346,4 +209,10 @@ case ":$PATH:" in
 esac
 
 echo ""
-ok "Herdr Canvas installed! Click 'Canvas' in Herdr's top-right bar to open it."
+if [[ "$INSTALL_MODE" == headless ]]; then
+  ok "Herdr Canvas headless CLI and skills installed."
+elif [[ "$MOD_NAME" != canvas ]]; then
+  ok "Herdr Canvas installed as '$MOD_NAME'. Configure your layout to use this mod."
+else
+  ok "Herdr Canvas installed! Click 'Canvas' in Herdr's top-right bar to open it."
+fi

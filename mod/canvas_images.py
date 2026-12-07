@@ -8,12 +8,14 @@ the exact same file without duplicating previews.
 """
 
 import argparse
+import base64
 import json
 import os
 import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 MIME_EXTS = [
@@ -25,6 +27,7 @@ MIME_EXTS = [
 ]
 
 ALLOWED_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg"}
+MAX_TRANSFER_IMAGE_BYTES = 5 * 1024 * 1024
 
 
 def emit(payload: dict, code: int = 0) -> None:
@@ -113,27 +116,17 @@ def read_clipboard_image() -> tuple[bytes | None, str | None, str | None]:
                 pass
         if shutil.which("osascript"):
             try:
-                import tempfile
-                fd, tmp = tempfile.mkstemp(suffix=".png")
-                os.close(fd)
-                script = (
-                    f'set f to open for access POSIX file "{tmp}" with write permission\n'
-                    'try\n'
-                    '  write (the clipboard as «class PNGf») to f\n'
-                    '  close access f\n'
-                    'on error errMsg\n'
-                    '  close access f\n'
-                    '  error errMsg\n'
-                    'end try'
-                )
-                res = subprocess.run(["osascript", "-e", script], capture_output=True, timeout=5, check=False)
-                raw = Path(tmp).read_bytes() if Path(tmp).is_file() else b""
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-                if res.returncode == 0 and raw:
-                    return raw, "png", None
+                script = Path(__file__).resolve().with_name("canvas_clipboard.applescript")
+                with tempfile.TemporaryDirectory() as directory:
+                    target = Path(directory) / "clipboard.png"
+                    target.touch()
+                    res = subprocess.run(
+                        ["osascript", str(script), str(target)], capture_output=True, timeout=5, check=False
+                    )
+                    if res.returncode == 0 and target.is_file():
+                        raw = target.read_bytes()
+                        if raw:
+                            return raw, "png", None
             except Exception as exc:
                 return None, None, f"Falha ao ler clipboard macOS: {exc}"
 
@@ -205,6 +198,26 @@ def cmd_sync_preview(args: argparse.Namespace) -> None:
     emit({"ok": dst.is_file(), "previewPath": preview_rel})
 
 
+def cmd_encode(args: argparse.Namespace) -> None:
+    with args.source.open("rb") as stream:
+        data = stream.read(MAX_TRANSFER_IMAGE_BYTES + 1)
+    if len(data) > MAX_TRANSFER_IMAGE_BYTES:
+        raise SystemExit("Image exceeds 5 MiB")
+    print(base64.b64encode(data).decode("ascii"))
+
+
+def cmd_decode(args: argparse.Namespace) -> None:
+    data = base64.b64decode(args.source.read_bytes(), validate=True)
+    fd, temporary = tempfile.mkstemp(dir=args.destination.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        os.replace(temporary, args.destination)
+        args.source.unlink()
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -232,6 +245,15 @@ def main() -> None:
     cs.add_argument("--src", required=True)
     cs.add_argument("--filename", required=True)
     cs.set_defaults(func=cmd_sync_preview)
+
+    encode = sub.add_parser("encode")
+    encode.add_argument("source", type=Path)
+    encode.set_defaults(func=cmd_encode)
+
+    decode = sub.add_parser("decode")
+    decode.add_argument("source", type=Path)
+    decode.add_argument("destination", type=Path)
+    decode.set_defaults(func=cmd_decode)
 
     args = p.parse_args()
     args.func(args)

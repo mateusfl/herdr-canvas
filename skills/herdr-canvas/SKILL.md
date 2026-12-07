@@ -15,9 +15,44 @@ description: >-
 Manage spatial cards, directed dependency arrows (`A → B`), cyclic validation
 loops (`gate ↺ entry`), named frames (card groups), and live agent links on the
 user's Herdr **Canvas** side panel. Changes written by the CLI reload live in
-Herdr within milliseconds and sync to Markdown files under
+Herdr locally and sync to Markdown files under
 `~/.config/herdr-app/data/canvas/cards/` (including `depends_on`, `blocks`,
 `loops`, and `agent` frontmatter fields).
+
+For a headless remote space, execute this CLI on the server where the agent is
+running. The panel on the computer uses the existing hc connection to read and
+write the same board; it refreshes periodically. Use the unqualified `sp...`
+ID from the skill reference. Before the first board exists, space discovery
+without a running Herdr App may not find it by name; pass the ID explicitly.
+On conflict, reload the board before reapplying the edit. If the connection
+drops during a save, check the server before retrying because the save may
+already have committed. The panel limits uploads to 5 MiB per image, and a
+full board read is subject to the 8 MiB hc output limit.
+Use the CLI for remote card updates so the panel sees them. Direct changes to
+remote Markdown files are outside the panel's file watch.
+
+Boards for remote spaces created by older versions may still be stored locally.
+When the remote board is missing, the panel reports the local copy and avoids
+creating an empty remote board. Follow the
+[migration procedure](#migrate-a-legacy-board-stored-locally).
+
+## Installation and troubleshooting
+
+- Keep the desktop and remote CLI on the same version. Rerun the installer to
+  update them. With `hc` present, automatic mode selects headless if
+  `herdr-app` is absent, or if the shell has neither a graphical session nor
+  an app socket. Use `./install.sh --headless` for CLI, skill, and image
+  support only, or `./install.sh --desktop` for the graphical integration.
+- If the panel cannot find the CLI, confirm the installed path in
+  `~/.config/herdr-canvas/installation.json`. The installer records that path
+  even with custom skill or bin directories. `HERDR_CANVAS_CLI` can override
+  discovery in the environment of the core that runs the CLI.
+- Set `HERDR_APP_HOME` when the app or server uses a custom data directory.
+  For an alternate mod name, run
+  `./install.sh --desktop --mod-name herdr-canvas --no-layout`, then update the
+  layout references. The standard uninstaller removes the default `canvas`
+  mod and layout integration. For an alternate name, switch to a layout that
+  does not use that mod before removing its integration.
 
 ## CLI
 
@@ -130,6 +165,24 @@ herdr-canvas update C-01 --space <space-id> --check "Validation"
 herdr-canvas update C-01 --space <space-id> --append "Done." --status done
 herdr-canvas attach-image C-01 /path/to/shot1.png /path/to/shot2.png --mention --space <space-id>
 ```
+
+### Migrate a legacy board stored locally
+
+Run the command on the computer that has the old board. The default checks the
+source and remote destination and prepares a bundle without copying board data;
+`--apply` performs the copy through `hc exec`:
+
+```bash
+herdr-canvas migrate --space servidor-teste/sp123
+herdr-canvas migrate --space servidor-teste/sp123 --apply
+```
+
+Manual edits in the local card Markdown are included. Images must be present
+under the board's `refs/` folder and be at most 5 MiB each. The bundle is
+limited to 32 MiB. The source stays in place as a backup. Migration refuses an
+existing remote board or card directory. If the command reports an unknown
+result after a timeout or lost reply, inspect the remote board before running
+`--apply` again.
 
 Cards may reference screenshots/images as `[imagem N]` in their Markdown body; the actual files live right alongside the cards under `~/.config/herdr-app/data/canvas/cards/<spaceSlug>/refs/` and their exact paths are listed under `<!-- canvas-images -->` at the bottom of the card's `.md` file.
 

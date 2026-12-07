@@ -1,7 +1,8 @@
 // Shared state, persistence, Markdown card sync, and right-drag bridge for Canvas.
 import * as fs from "fs/promises";
-import { appHome, home, spaces, panes, focused, agents, terminals, run, exec, closeOverlay, notify, setShared, shared, checking } from "herdr";
+import { appHome, home, spaces, panes, focused, agents, terminals, run, exec, readTextFile, closeOverlay, notify, setShared, shared, checking } from "herdr";
 import {
+  copyExternalFile,
   focusAgentInMainWindow,
   mkdirExternal,
   pasteTextToMainWindowTerminal,
@@ -442,6 +443,125 @@ export function cardMarkdownPath(board, card) {
   return `${cardDirForBoard(board)}/${card.code}.md`;
 }
 
+function remoteSpace(space) {
+  if (!space?.machine || !space.id?.startsWith(`${space.machine}/`)) return null;
+  return { machine: space.machine, id: space.id.slice(space.machine.length + 1) };
+}
+
+function remoteBoard(board) {
+  return typeof board?.spaceId === "string" && board.spaceId.includes("/");
+}
+
+const CLI_DISCOVERY_PATH = "mods/canvas/canvas_discovery.py";
+
+async function remoteBridge(space, action, extra = []) {
+  const remote = remoteSpace(space);
+  if (!remote) throw new Error("Identidade do space remoto inválida.");
+  // Discovery runs on the remote host, where the CLI's path is not yet known.
+  const discovery = await readTextFile(`${appHome()}/${CLI_DISCOVERY_PATH}`);
+  if (!discovery) throw new Error("Auxiliar de descoberta ausente. Reinstale o mod Herdr Canvas.");
+  const res = await exec("python3", ["-c", discovery, "bridge", action, remote.id,
+    space.name || remote.id, space.folder || "", ...extra], { on: remote.machine, timeout: 15000 });
+  if (res.code !== 0) throw new Error(res.stderr || "CLI remota indisponível ou incompatível.");
+  const reply = JSON.parse(res.stdout);
+  if (reply.protocol !== 1) throw new Error("Versão da CLI remota incompatível.");
+  return reply;
+}
+
+async function localBridge(space, action, extra = []) {
+  const appRoot = getPrimaryAppHome();
+  const res = await exec("python3", [`${appRoot}/${CLI_DISCOVERY_PATH}`, "--app-home", appRoot, "bridge", action,
+    space.id, space.name || space.id, space.folder || "", ...extra], { timeout: 15000 });
+  if (res.code !== 0) throw new Error(res.stderr || "CLI local indisponível ou incompatível.");
+  const reply = JSON.parse(res.stdout);
+  if (reply.protocol !== 1) throw new Error("Versão da CLI local incompatível.");
+  return reply;
+}
+
+async function commitRemoteBoard(space, revision, snapshot, bridge = remoteBridge) {
+  if (encodeURIComponent(snapshot).length <= 100000) {
+    return bridge(space, "put", [revision, snapshot]);
+  }
+  return stageRemoteString(space, snapshot, (token) => bridge(space, "put", [revision, `@${token}`]), bridge);
+}
+
+async function stageRemoteString(space, data, consume, bridge = remoteBridge) {
+  const token = `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
+  await bridge(space, "begin", [token]);
+  try {
+    let part = "";
+    for (const character of data) {
+      part += character;
+      if (part.length >= 16000) {
+        await bridge(space, "append", [token, part]);
+        part = "";
+      }
+    }
+    if (part) await bridge(space, "append", [token, part]);
+    return await consume(token);
+  } finally {
+    await bridge(space, "discard", [token]).catch(() => {});
+  }
+}
+
+async function uploadRemoteImage(space, image) {
+  try {
+    const result = await exec("python3", [canvasImagesScriptPath(), "encode", image.absPath], { timeout: 10000 });
+    if (result.code !== 0) throw new Error(result.stderr || "Falha ao ler imagem.");
+    const reply = await stageRemoteString(space, result.stdout.trim(), (token) =>
+      remoteBridge(space, "image-store", [token, JSON.stringify({ filename: image.filename, num: image.num })]));
+    return reply.image;
+  } finally {
+    await unlinkCanvasFile(image.absPath).catch(() => {});
+  }
+}
+
+export async function refreshRemoteBoard(space) {
+  if (!remoteSpace(space) || checking()) return false;
+  const st = storeState();
+  st.remotePending ??= new Map();
+  if (st.remotePending.has(space.id)) return false;
+  try {
+    const reply = await remoteBridge(space, "get");
+    if (st.remotePending.has(space.id)) return false;
+    (st.remoteAppHomes ??= new Map()).set(space.id, reply.appHome || "~/.config/herdr-app");
+    if (reply.revision === "missing") {
+      try {
+        const legacyPath = boardFilePath(space.id);
+        const legacyText = await readTextFile(legacyPath).catch(() => fs.readFile(legacyPath, "utf8"));
+        const old = legacyText === null ? null : JSON.parse(legacyText);
+        if (old?.cards?.length || old?.edges?.length || old?.frames?.length) {
+          st.remoteRevisions?.delete(space.id);
+          if (!st.remoteLegacy?.has(space.id)) {
+            (st.remoteLegacy ??= new Set()).add(space.id);
+            notify({ title: "Board local anterior encontrado", body: `Use herdr-canvas migrate --space ${space.id} para conferir a migração.`, level: "error" });
+          }
+          return false;
+        }
+      } catch (err) {
+        const message = String(err?.message ?? err);
+        throw new Error(`Não foi possível ler o board local anterior: ${message}. Confira com herdr-canvas migrate --space ${space.id}.`);
+      }
+    }
+    st.remoteErrors?.delete(space.id);
+    st.remoteRevisions ??= new Map();
+    if (st.remoteRevisions.get(space.id) === reply.revision) return false;
+    reply.board.spaceId = space.id;
+    st.remoteRevisions.set(space.id, reply.revision);
+    (st.remoteObjectRevisions ??= new WeakMap()).set(reply.board, reply.revision);
+    st.boards.set(space.id, reply.board);
+    wakeStoreListeners();
+    return true;
+  } catch (err) {
+    st.remoteRevisions?.delete(space.id);
+    if (!st.remoteErrors?.has(space.id)) {
+      (st.remoteErrors ??= new Set()).add(space.id);
+      notify({ title: "Canvas remoto indisponível", body: String(err?.message ?? err), level: "error" });
+    }
+    return false;
+  }
+}
+
 export function canvasImagesScriptPath() {
   return `${getPrimaryAppHome()}/mods/canvas/canvas_images.py`;
 }
@@ -457,7 +577,7 @@ export async function pasteImageFromClipboard(board, space, prefix, num) {
         "--app-home",
         getPrimaryAppHome(),
         "--space-slug",
-        board.spaceSlug || "space",
+        remoteBoard(board) ? "remote-uploads" : (board.spaceSlug || "space"),
         "--space-folder",
         space?.folder || "",
         "--prefix",
@@ -468,6 +588,7 @@ export async function pasteImageFromClipboard(board, space, prefix, num) {
       { timeout: 8000 },
     );
     const parsed = JSON.parse((res?.stdout || "").trim() || "{}");
+    if (parsed.ok && remoteBoard(board)) parsed.image = await uploadRemoteImage(space, parsed.image);
     return parsed.ok ? parsed : { ok: false, error: parsed.error || "Nenhuma imagem na área de transferência." };
   } catch (err) {
     return { ok: false, error: String(err?.message ?? err) };
@@ -485,7 +606,7 @@ export async function attachImageFiles(board, space, prefix, num, paths) {
         "--app-home",
         getPrimaryAppHome(),
         "--space-slug",
-        board.spaceSlug || "space",
+        remoteBoard(board) ? "remote-uploads" : (board.spaceSlug || "space"),
         "--space-folder",
         space?.folder || "",
         "--prefix",
@@ -497,6 +618,17 @@ export async function attachImageFiles(board, space, prefix, num, paths) {
       { timeout: 10000 },
     );
     const parsed = JSON.parse((res?.stdout || "").trim() || "{}");
+    if (remoteBoard(board) && parsed.images?.length) {
+      const uploaded = [];
+      const errors = parsed.errors ?? [];
+      for (const im of parsed.images) {
+        try { uploaded.push(await uploadRemoteImage(space, im)); }
+        catch (err) { errors.push(String(err?.message ?? err)); }
+      }
+      parsed.images = uploaded;
+      parsed.errors = errors;
+      parsed.ok = uploaded.length > 0;
+    }
     return {
       ok: Boolean(parsed.ok),
       images: Array.isArray(parsed.images) ? parsed.images : [],
@@ -507,7 +639,32 @@ export async function attachImageFiles(board, space, prefix, num, paths) {
   }
 }
 
+async function mirrorDetachedPreview(path) {
+  if (!isDetachedWindow() || !path.startsWith("data/canvas/") || path.split("/").includes("..")) return;
+  // Herdr resolves image assets from the app home of the window rendering them.
+  await copyExternalFile(`${getPrimaryAppHome()}/${path}`, `${appHome()}/${path}`);
+}
+
 export async function ensureImagePreview(board, img) {
+  if (remoteBoard(board)) {
+    const space = spaces().find((s) => s.id === board.spaceId);
+    const card = board.cards?.find((c) => (c.images ?? []).some((i) => i.filename === img?.filename));
+    if (!space || !card || !/^[a-zA-Z0-9_.-]+$/.test(img?.filename || "")) return null;
+    try {
+      const result = await remoteBridge(space, "image", [card.code, img.filename]);
+      const rel = `data/canvas/remote-previews/${encodeURIComponent(space.id)}/${img.filename}`;
+      const target = `${getPrimaryAppHome()}/${rel}`;
+      const tmp = `${target}.${Math.random().toString(36).slice(2)}.base64`;
+      await ensureCanvasDir(target.slice(0, target.lastIndexOf("/")));
+      await writeCanvasTextFile(tmp, result.data);
+      const saved = await exec("python3", [canvasImagesScriptPath(), "decode", tmp, target], { timeout: 10000 });
+      if (saved.code !== 0) throw new Error(saved.stderr);
+      await mirrorDetachedPreview(rel);
+      return rel;
+    } catch {
+      return null;
+    }
+  }
   if (!board || !img?.absPath || !img?.filename || checking()) return img?.previewPath ?? null;
   try {
     const res = await exec(
@@ -528,16 +685,27 @@ export async function ensureImagePreview(board, img) {
     );
     const parsed = JSON.parse((res?.stdout || "").trim() || "{}");
     if (parsed.ok && parsed.previewPath) {
+      await mirrorDetachedPreview(parsed.previewPath);
       img.previewPath = parsed.previewPath;
       return parsed.previewPath;
     }
   } catch {
     // Best-effort preview mirror.
   }
-  return img?.previewPath ?? null;
+  return isDetachedWindow() ? null : img?.previewPath ?? null;
 }
 
-export async function removeImageFiles(images, keepPaths = null) {
+export async function removeImageFiles(images, keepPaths = null, board = null) {
+  if (remoteBoard(board)) {
+    const space = spaces().find((s) => s.id === board.spaceId);
+    if (!space) return;
+    for (const img of images ?? []) {
+      if (!keepPaths?.has(img.absPath) && img.filename) {
+        await remoteBridge(space, "image-remove", [img.filename]).catch(() => {});
+      }
+    }
+    return;
+  }
   if (!images?.length || checking()) return;
   const root = getPrimaryAppHome();
   const toDelete = new Set();
@@ -562,7 +730,9 @@ export function displayPath(absPath) {
 }
 
 export function formatCardReference(board, card) {
-  const mdPath = displayPath(cardMarkdownPath(board, card));
+  const mdPath = remoteBoard(board)
+    ? `${storeState().remoteAppHomes?.get(board.spaceId) || "~/.config/herdr-app"}/data/canvas/cards/${board.spaceSlug}/${card.code}.md`
+    : displayPath(cardMarkdownPath(board, card));
   const cleanTitle = String(card.title || "Untitled").replace(/\s+/g, " ").trim();
   const safeTitle = cleanTitle.replace(/"/g, "'");
   return `[card #${card.code} · ${card.type} · "${safeTitle}" · ${mdPath}] `;
@@ -574,7 +744,8 @@ export function formatSkillReference(space, skill = null) {
   if (slug === "herdr-canvas") {
     if (space?.id) {
       const safeName = String(space.name || space.id).replace(/"/g, "'");
-      return `[herdr-canvas-skill · space: "${safeName}" (${space.id}) · ${skillPath}] `;
+      const id = remoteSpace(space)?.id || space.id;
+      return `[herdr-canvas-skill · space: "${safeName}" (${id}) · ${skillPath}] `;
     }
     return `[herdr-canvas-skill · ${skillPath}] `;
   }
@@ -1099,10 +1270,17 @@ export async function loadBoard(space) {
   if (!space?.id) return null;
   const st = storeState();
   if (checking()) return getCachedBoard(space);
-  const file = boardFilePath(space.id);
+  if (remoteSpace(space)) {
+    await refreshRemoteBoard(space);
+    return getCachedBoard(space);
+  }
+  if (st.remotePending?.has(space.id)) return getCachedBoard(space);
   try {
-    const raw = await fs.readFile(file, "utf8");
-    const parsed = JSON.parse(raw);
+    const reply = await localBridge(space, "get");
+    if (st.remotePending?.has(space.id)) return getCachedBoard(space);
+    st.remoteRevisions ??= new Map();
+    if (st.remoteRevisions.get(space.id) === reply.revision && st.boards.has(space.id)) return st.boards.get(space.id);
+    const parsed = reply.board;
     const board = {
       ...defaultBoard(space),
       ...parsed,
@@ -1118,24 +1296,56 @@ export async function loadBoard(space) {
       edges: Array.isArray(parsed?.edges) ? parsed.edges : [],
       frames: Array.isArray(parsed?.frames) ? parsed.frames : [],
     };
+    st.remoteRevisions.set(space.id, reply.revision);
+    (st.remoteObjectRevisions ??= new WeakMap()).set(board, reply.revision);
     st.boards.set(space.id, board);
     return board;
-  } catch {
-    const board = getCachedBoard(space);
-    return board;
+  } catch (err) {
+    st.remoteRevisions?.delete(space.id);
+    notify({ title: "Canvas local indisponível", body: String(err?.message ?? err), level: "error" });
+    return getCachedBoard(space);
   }
 }
 
 export async function saveBoard(board, space) {
   if (!board || checking()) return;
   const st = storeState();
-  board.spaceName = space?.name || board.spaceName;
-  st.boards.set(board.spaceId, board);
-  await ensureCanvasDir(boardsDir());
-  const file = boardFilePath(board.spaceId);
-  (st.lastSelfBoardWrite ??= new Map()).set(file, Date.now());
-  await writeCanvasTextFile(file, JSON.stringify(board, null, 2));
-  bumpCanvasRev();
+  if (space?.id) {
+    const isRemote = Boolean(remoteSpace(space));
+    st.remotePending ??= new Map();
+    const snapshot = JSON.stringify(board);
+    const previous = st.remotePending.get(space.id) ?? Promise.resolve();
+    const pending = previous.then(async () => {
+      const revision = st.remoteRevisions?.get(space.id);
+      if (!revision) throw new Error("Board indisponível. Aguarde a atualização.");
+      if (st.boards.get(space.id) !== board || st.remoteObjectRevisions?.get(board) !== revision) {
+        throw new Error("O board mudou durante a edição. Recarregue e refaça a alteração.");
+      }
+      const reply = await commitRemoteBoard(space, revision, snapshot, isRemote ? remoteBridge : localBridge);
+      if (reply.error === "conflict") throw new Error("O board foi alterado por outra sessão. Recarregue e refaça a alteração.");
+      if (reply.error === "markdown_conflict") throw new Error(`O Markdown de #${reply.card} tem alterações pendentes. Sincronize-o antes de salvar.`);
+      if (reply.error || !reply.revision) throw new Error("A gravação não foi confirmada pelo Canvas.");
+      st.remoteRevisions.set(space.id, reply.revision);
+      st.remoteObjectRevisions.set(board, reply.revision);
+      bumpCanvasRev();
+    });
+    st.remotePending.set(space.id, pending);
+    try {
+      await pending;
+    } catch (err) {
+      st.remoteRevisions?.delete(space.id);
+      notify({ title: isRemote ? "Alteração remota não confirmada" : "Alteração local não confirmada", body: String(err?.message ?? err), level: "error" });
+      if (st.remotePending.get(space.id) === pending) {
+        st.remotePending.delete(space.id);
+        if (isRemote) await refreshRemoteBoard(space);
+        else await loadBoard(space);
+      }
+      throw err;
+    } finally {
+      if (st.remotePending.get(space.id) === pending) st.remotePending.delete(space.id);
+    }
+    return;
+  }
 }
 
 export async function reloadBoardIfExternalChange(space, changedPaths) {
@@ -1145,37 +1355,26 @@ export async function reloadBoardIfExternalChange(space, changedPaths) {
   const root = boardsDir();
   const relevant = (changedPaths ?? []).some((p) => p === target || p === root);
   if (!relevant) return false;
-  const selfAt = st.lastSelfBoardWrite?.get(target) ?? 0;
-  if (Date.now() - selfAt < 500) return false;
+  const before = st.remoteRevisions?.get(space.id);
   await loadBoard(space);
-  return true;
+  return before !== st.remoteRevisions?.get(space.id);
 }
 
 export async function syncCardMarkdown(board, card, space) {
   if (!board || !card || checking()) return null;
-  const st = storeState();
-  const dir = cardDirForBoard(board);
-  const file = cardMarkdownPath(board, card);
-  await ensureCanvasDir(dir);
-  st.lastSelfWrite.set(file, Date.now());
-  const md = renderCardMarkdown(board, card, space);
-  await writeCanvasTextFile(file, md);
-  return file;
+  // The bridge writes board and Markdown while holding the same lock as CLI.
+  return remoteBoard(board) ? null : cardMarkdownPath(board, card);
 }
 
 export async function removeCardMarkdown(board, card) {
-  if (!board || !card || checking()) return;
-  const file = cardMarkdownPath(board, card);
-  try {
-    await unlinkCanvasFile(file);
-  } catch {
-    // Ignore if already absent.
-  }
+  // Removed by the bridge together with the board update.
 }
 
 export async function syncExternalMarkdownChanges(board, space, changedPaths) {
   if (!board || !space?.id || checking()) return false;
   const st = storeState();
+  const pending = st.remotePending?.get(space.id);
+  if (pending) await pending.catch(() => {});
   const now = Date.now();
   const relevant = (changedPaths ?? []).filter((p) => {
     if (!p.endsWith(".md")) return false;
@@ -1404,7 +1603,8 @@ function makeCardAgent(terminal, label = "") {
 }
 
 export async function assignCardAgent(space, cardId, terminal, label = "", options = {}) {
-  const address = String(terminal ?? "").trim();
+  let address = String(terminal ?? "").trim();
+  if (space?.machine && address.startsWith(`${space.machine}/`)) address = address.slice(space.machine.length + 1);
   const card = getCachedBoard(space)?.cards.find((c) => c.id === cardId);
   if (!address || !card) return null;
   const agent = makeCardAgent(address, label);
@@ -1569,9 +1769,9 @@ export async function deleteCards(space, cardIds) {
     }
   }
   const removedImages = removed.flatMap((c) => c.images ?? []);
+  await saveBoard(board, space);
   await Promise.all([
-    saveBoard(board, space),
-    removeImageFiles(removedImages, keepPaths),
+    removeImageFiles(removedImages, keepPaths, board),
     ...removed.map((c) => removeCardMarkdown(board, c)),
     ...touchedCards.map((c) => syncCardMarkdown(board, c, space)),
   ]);

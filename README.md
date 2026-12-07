@@ -29,6 +29,16 @@ cd herdr-canvas
 ./install.sh
 ```
 
+### Servidor sem interface gráfica
+
+Instale a mesma versão no computador com Herdr App e no servidor. O instalador
+detecta o modo headless em um servidor sem interface gráfica com `hc`. Use
+`./install.sh --headless` para selecionar esse modo explicitamente.
+
+O board fica no servidor e aparece no painel do computador pela conexão
+`hc`. Para opções de instalação e migração de boards antigos, consulte a
+[skill do Herdr Canvas](skills/herdr-canvas/SKILL.md#installation-and-troubleshooting).
+
 > **Modo desenvolvimento (`--link`)**: usa symlinks direto para o checkout do repositório, mantendo edições sempre rastreadas no git:
 > ```bash
 > ./install.sh --link
@@ -50,7 +60,7 @@ cd herdr-canvas
 
 ### Requisitos
 
-- **Herdr** instalado (`~/.config/herdr-app`)
+- **Herdr App** para a interface gráfica; no servidor remoto basta `hc` e a CLI/skills instaladas em modo headless.
 - **Python 3.10+**
 - Opcional (para `Ctrl+V` de imagens): `wl-paste` (Wayland), `xclip` (X11) ou macOS nativo (`osascript` / `pngpaste`).
 
@@ -102,4 +112,5 @@ herdr-canvas archive C-01 C-02
 ./uninstall.sh
 ```
 
-Os dados dos seus boards e cards ficam preservados em `~/.config/herdr-app/data/canvas/`.
+O comando remove a instalação padrão e preserva os dados em
+`~/.config/herdr-app/data/canvas/`.

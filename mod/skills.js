@@ -5,6 +5,7 @@ import * as fs from "fs/promises";
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import {
+  appHome,
   home,
   spaces,
   panes,
@@ -192,12 +193,7 @@ export async function revealSkillInFileManager(skill) {
       if (await callLinuxFileManager1("ShowItems", absFile)) return;
       if (await callLinuxFileManager1("ShowFolders", absDir)) return;
       // Fallback: launch xdg-open detached so Herdr's exec pipe/timeout never blocks or kills it.
-      const r = await exec("sh", [
-        "-c",
-        'if [ ! -e "$1" ]; then exit 2; fi; if command -v setsid >/dev/null 2>&1; then setsid -f xdg-open "$1" >/dev/null 2>&1 </dev/null; else nohup xdg-open "$1" >/dev/null 2>&1 </dev/null & fi',
-        "canvas-open",
-        absDir,
-      ]);
+      const r = await exec("sh", [`${appHome()}/mods/canvas/canvas_desktop.sh`, "open-directory", absDir]);
       if (r.code === 0) return;
       if (r.code === 2) {
         notify({

@@ -2,11 +2,20 @@
 """CLI helper for AI agents to manage Herdr Canvas cards and dependency edges per space."""
 
 import argparse
+import base64
+import copy
+import hashlib
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
 import json
 import math
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1846,6 +1855,12 @@ def cmd_attach_image(args: argparse.Namespace) -> None:
     images = card.setdefault("images", [])
     next_num = max((int(im.get("num") or 0) for im in images if isinstance(im, dict)), default=0) + 1
     helper = APP_HOME / "mods" / "canvas" / "canvas_images.py"
+    if not helper.is_file():
+        helper = Path(__file__).resolve().parent / "canvas_images.py"
+    if not helper.is_file():
+        helper = Path(__file__).resolve().parents[3] / "mod" / "canvas_images.py"
+    if not helper.is_file():
+        helper = Path(__file__).resolve().parents[2] / "mod" / "canvas_images.py"
     proc = subprocess.run(
         [
             "python3",
@@ -2089,9 +2104,161 @@ def cmd_unframe(args: argparse.Namespace) -> None:
     print(f"Ungrouped frame {frame.get('title')!r} ({frame.get('id')}) in {space.get('name')} (cards preserved).")
 
 
+def import_markdown_edits(board: dict, card: dict, snapshots: dict) -> None:
+    """Preserve pending manual edits before copying a legacy board."""
+    path = card_md_path(board, card)
+    if not path.exists():
+        snapshots[path] = None
+        return
+    raw = path.read_bytes()
+    snapshots[path] = raw
+    text = raw.decode("utf-8")
+    match = re.match(r"^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$", text)
+    if not match:
+        raise SystemExit(f"Cannot parse {path}; repair the Markdown before migration")
+    meta = {}
+    for line in match.group(1).splitlines():
+        if line and not line[0].isspace() and ":" in line:
+            key, value = line.split(":", 1)
+            meta[key.strip()] = value.strip()
+    if meta.get("id") != card.get("code"):
+        raise SystemExit(f"Card id in {path} does not match the board")
+    rest = re.sub(r"^(?:\r?\n)+", "", match.group(2))
+    heading = re.match(r"^#\s+([^\r\n]+)(?:\r?\n([\s\S]*))?$", rest)
+    if not heading:
+        raise SystemExit(f"Cannot parse title in {path}; repair the Markdown before migration")
+    body = re.sub(r"^(?:\r?\n)+", "", heading.group(2) or "")
+    body = re.sub(r"\r?\n?<!-- canvas-(?:images|loop-log) -->[\s\S]*$", "", body).rstrip()
+    for key, valid in (("type", VALID_TYPES), ("status", VALID_STATUSES), ("priority", VALID_PRIORITIES)):
+        if meta.get(key) in valid:
+            card[key] = meta[key]
+    if meta.get("archived") in ("true", "false"):
+        card["archived"] = meta["archived"] == "true"
+    agent = meta.get("agent", "").strip("\"' ")
+    current_agent = card.get("agent") if isinstance(card.get("agent"), dict) else {}
+    if agent and agent not in ("null", "~") and agent != current_agent.get("terminal"):
+        card["agent"] = {"terminal": agent, "label": agent, "assignedAt": now_iso()}
+    card["title"] = heading.group(1).strip()
+    card["body"] = body
+
+
+def cmd_migrate(args: argparse.Namespace) -> None:
+    match = re.fullmatch(r"([a-zA-Z0-9._-]+)/(sp[a-zA-Z0-9_-]+)", args.space.strip())
+    if not match:
+        raise SystemExit("Use a machine-qualified space id, e.g. --space servidor-teste/sp123")
+    machine, sid = match.groups()
+    path = board_path(args.space)
+    if not path.is_file():
+        raise SystemExit(f"No legacy local board at {path}")
+    raw = path.read_bytes()
+    original = json.loads(raw)
+    if original.get("spaceId") != args.space:
+        raise SystemExit("Legacy board identity does not match the requested space")
+    board = copy.deepcopy(original)
+    slug = board.get("spaceSlug")
+    if not isinstance(slug, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", slug):
+        raise SystemExit("Invalid legacy board slug")
+    if any(not isinstance(board.get(key), list) for key in ("cards", "edges")):
+        raise SystemExit("Invalid legacy board")
+    board.setdefault("frames", [])
+    images = {}
+    snapshots = {path: raw}
+    refs_root = CARDS_DIR / slug / "refs"
+    refs = refs_root.resolve()
+    card_root = (CARDS_DIR / slug).resolve()
+    if refs_root.is_symlink() or refs != card_root / "refs":
+        raise SystemExit("Legacy refs directory must be a real directory inside the card folder")
+    for card in board["cards"]:
+        if not isinstance(card, dict) or not re.fullmatch(r"C-\d+", str(card.get("code", ""))):
+            raise SystemExit("Invalid legacy card")
+        import_markdown_edits(board, card, snapshots)
+        for image in card.get("images") or []:
+            name = image.get("filename") if isinstance(image, dict) else None
+            if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]+", name) or name in (".", ".."):
+                raise SystemExit("Invalid legacy image filename")
+            src = refs / name
+            if src.is_symlink() or src.parent != refs or not src.is_file():
+                raise SystemExit(f"Legacy image missing or outside refs: {name}")
+            if image.get("absPath") and Path(image["absPath"]).expanduser().resolve() != src:
+                raise SystemExit(f"Legacy image path does not match its refs file: {name}")
+            if image.get("relPath") not in (None, "", f"refs/{name}"):
+                raise SystemExit(f"Unexpected legacy image relative path: {name}")
+            if src.stat().st_size > 5 * 1024 * 1024:
+                raise SystemExit(f"Legacy image exceeds 5 MiB: {name}")
+            data = src.read_bytes()
+            snapshots[src] = data
+            images[name] = base64.b64encode(data).decode("ascii")
+    def source_unchanged():
+        for file, expected in snapshots.items():
+            try:
+                actual = file.read_bytes()
+            except FileNotFoundError:
+                actual = None
+            if actual != expected:
+                return False
+        return True
+    bundle = json.dumps({"board": board, "images": images}, ensure_ascii=False).encode("utf-8")
+    if len(bundle) > 32 * 1024 * 1024:
+        raise SystemExit("Migration bundle exceeds 32 MiB")
+    name = str(board.get("spaceName") or sid)
+    base = ["hc", "exec", "--on", machine, "--timeout", "120"]
+    discovery = Path(__file__).resolve().with_name("canvas_discovery.py").read_text(encoding="utf-8")
+    command = ["python3", "-c", discovery, "bridge"]
+    try:
+        preview = subprocess.run(base + command + ["get", sid, name, ""], capture_output=True, timeout=130)
+    except subprocess.TimeoutExpired as exc:
+        raise SystemExit("Tempo esgotado ao consultar o destino remoto; nenhum board foi copiado. Confira a conexão e tente novamente.") from exc
+    except OSError as exc:
+        raise SystemExit(f"Não foi possível iniciar hc para consultar o destino: {exc}") from exc
+    if preview.returncode:
+        raise SystemExit(f"Could not query remote board: {preview.stderr.decode('utf-8', 'replace').strip()}")
+    state = json.loads(preview.stdout)
+    if state.get("protocol") != 1 or state.get("revision") != "missing":
+        raise SystemExit("Remote board already exists or has an incompatible protocol; nothing was copied")
+    print(f"Legacy board: {len(board['cards'])} card(s), {len(images)} image(s), {len(bundle)} bytes")
+    if not args.apply:
+        print("Preview only; no board data was copied. Add --apply to copy; the local board is retained.")
+        return
+    if not source_unchanged():
+        raise SystemExit("Local source changed during preparation; nothing was copied")
+    try:
+        result = subprocess.run(base + ["-i"] + command + ["import", sid, name, "", "missing"],
+                                input=bundle, capture_output=True, timeout=130)
+    except subprocess.TimeoutExpired as exc:
+        raise SystemExit("Migration result is unknown because hc timed out; inspect the remote board before retrying. The local source was retained.") from exc
+    except OSError as exc:
+        raise SystemExit(f"Could not start hc for migration: {exc}. The local source was retained.") from exc
+    if result.returncode:
+        raise SystemExit("Migration not confirmed; inspect the remote board before retrying: "
+                         + result.stderr.decode("utf-8", "replace").strip())
+    try:
+        reply = json.loads(result.stdout)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SystemExit("Migration result is unknown because the remote reply was incomplete; inspect the remote board before retrying. The local source was retained.") from exc
+    if reply.get("error") or not reply.get("revision"):
+        raise SystemExit("Migration was not applied: " + str(reply.get("error") or "invalid response"))
+    if not source_unchanged():
+        raise SystemExit("Remote copy created, but the local source changed during migration; review both boards")
+    print("Remote board created. The original local board and images were preserved.")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="herdr-canvas", description="Manage Herdr Canvas cards and dependencies per space.")
     sub = p.add_subparsers(dest="command", required=True)
+
+    bridge = sub.add_parser("bridge", help=argparse.SUPPRESS)
+    bridge.add_argument("action", choices=("get", "put", "begin", "append", "discard", "image", "image-store", "image-remove", "import"))
+    bridge.add_argument("space_id")
+    bridge.add_argument("space_name")
+    bridge.add_argument("space_folder")
+    bridge.add_argument("revision", nargs="?")
+    bridge.add_argument("payload", nargs="?")
+    bridge.set_defaults(func=cmd_bridge)
+
+    migrate = sub.add_parser("migrate", help="Copy a legacy local remote-space board to its machine")
+    migrate.add_argument("--space", required=True, help="Machine-qualified space id, e.g. servidor-teste/sp123")
+    migrate.add_argument("--apply", action="store_true", help="Copy after preview; default only checks the destination and prepares the bundle")
+    migrate.set_defaults(func=cmd_migrate)
 
     sp = sub.add_parser("spaces", help="List available Herdr spaces")
     sp.add_argument("--json", action="store_true")
@@ -2268,10 +2435,224 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def cmd_bridge(args: argparse.Namespace) -> None:
+    """Versioned transport for a remote panel; called under the CLI lock."""
+    if not re.fullmatch(r"sp[a-zA-Z0-9_-]+", args.space_id):
+        raise SystemExit("Invalid remote space id")
+    if args.action in ("begin", "append", "discard") or (args.action == "put" and args.payload and args.payload.startswith("@")):
+        token = args.payload[1:] if args.action == "put" else args.revision
+        if not token or not re.fullmatch(r"[a-zA-Z0-9_-]{16,100}", token):
+            raise SystemExit("Invalid transfer token")
+        staging = APP_HOME / "data" / "canvas" / "staging"
+        staging.mkdir(parents=True, exist_ok=True, mode=0o700)
+        transfer = staging / token
+        if args.action == "begin":
+            with transfer.open("x", encoding="utf-8"):
+                pass
+            print('{"protocol": 1}')
+            return
+        if args.action == "append":
+            if not transfer.is_file() or transfer.stat().st_size + len((args.payload or "").encode("utf-8")) > 8 * 1024 * 1024:
+                raise SystemExit("Missing or oversized transfer")
+            with transfer.open("a", encoding="utf-8") as out:
+                out.write(args.payload or "")
+            print('{"protocol": 1}')
+            return
+        if args.action == "discard":
+            transfer.unlink(missing_ok=True)
+            print('{"protocol": 1}')
+            return
+        args.payload = transfer.read_text(encoding="utf-8")
+        transfer.unlink()
+    space = {"id": args.space_id, "name": args.space_name or args.space_id,
+             "folder": args.space_folder, "active": False}
+    if args.action == "import":
+        destination = board_path(space["id"])
+        if args.revision != "missing" or destination.exists() or destination.is_symlink():
+            print(json.dumps({"protocol": 1, "error": "conflict"}))
+            return
+        raw_bundle = sys.stdin.buffer.read(32 * 1024 * 1024 + 1)
+        if len(raw_bundle) > 32 * 1024 * 1024:
+            raise SystemExit("Migration bundle exceeds 32 MiB")
+        bundle = json.loads(raw_bundle)
+        board = bundle.get("board") if isinstance(bundle, dict) else None
+        images = bundle.get("images") if isinstance(bundle, dict) else None
+        if not isinstance(board, dict) or not isinstance(images, dict) or any(
+                not isinstance(board.get(k), list) for k in ("cards", "edges", "frames")):
+            raise SystemExit("Invalid migration bundle")
+        cards = board["cards"]
+        if any(not isinstance(c, dict) or not re.fullmatch(r"C-\d+", str(c.get("code", "")))
+               or not isinstance(c.get("id"), str) or not c.get("id")
+               or c.get("type") not in VALID_TYPES or c.get("status") not in VALID_STATUSES
+               for c in cards):
+            raise SystemExit("Invalid card in migration bundle")
+        if len({c["id"] for c in cards}) != len(cards) or len({c["code"] for c in cards}) != len(cards):
+            raise SystemExit("Duplicate cards in migration bundle")
+        board["spaceId"] = space["id"]
+        board["spaceName"] = space["name"]
+        board["spaceSlug"] = f"{slugify(space['name'], 'space')}-{space_key(space['id'])}"
+        target = CARDS_DIR / board["spaceSlug"]
+        if target.exists() or target.is_symlink():
+            raise SystemExit("Remote card directory already exists; no files were replaced")
+        CARDS_DIR.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=".canvas-import-", dir=CARDS_DIR))
+        moved = False
+        try:
+            for card in cards:
+                for image in card.get("images") or []:
+                    name = image.get("filename") if isinstance(image, dict) else None
+                    if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]+", name) or name in (".", "..") or name not in images:
+                        raise SystemExit("Invalid image in migration bundle")
+                    raw = base64.b64decode(images[name], validate=True)
+                    if len(raw) > 5 * 1024 * 1024:
+                        raise SystemExit("Migration image exceeds 5 MiB")
+                    refs = staging / "refs"
+                    refs.mkdir(exist_ok=True)
+                    file = refs / name
+                    if file.exists() and file.read_bytes() != raw:
+                        raise SystemExit("Conflicting image filenames")
+                    file.write_bytes(raw)
+                    final = target / "refs" / name
+                    image.update({"filename": name, "relPath": f"refs/{name}", "absPath": str(final),
+                                  "previewPath": os.path.relpath(final, APP_HOME).replace(os.sep, "/")})
+                (staging / f"{card['code']}.md").write_text(render_card_md(board, card, space), encoding="utf-8")
+            # Reserve the destination exclusively; never replace an existing
+            # directory even if it appeared after the initial check.
+            target.mkdir()
+            moved = True
+            for child in staging.iterdir():
+                os.rename(child, target / child.name)
+            staging.rmdir()
+            atomic_write_text(destination, json.dumps(board, indent=2, ensure_ascii=False) + "\n")
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            if moved:
+                shutil.rmtree(target, ignore_errors=True)
+            raise
+        revision = hashlib.sha256(destination.read_bytes()).hexdigest()
+        print(json.dumps({"protocol": 1, "revision": revision}))
+        return
+    if args.action in ("image", "image-store", "image-remove"):
+        board = load_board(space)
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", board.get("spaceSlug", "")):
+            raise SystemExit("Invalid board slug")
+        if args.action == "image-store":
+            token = args.revision or ""
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{16,100}", token):
+                raise SystemExit("Invalid transfer token")
+            meta = json.loads(args.payload or "{}")
+            filename = meta.get("filename", "")
+        else:
+            filename = (args.payload if args.action == "image" else args.revision) or ""
+        if not re.fullmatch(r"[a-zA-Z0-9_.-]+", filename) or filename in (".", ".."):
+            raise SystemExit("Invalid image filename")
+        path = CARDS_DIR / board["spaceSlug"] / "refs" / filename
+        if args.action == "image-store":
+            transfer = APP_HOME / "data" / "canvas" / "staging" / token
+            try:
+                data = base64.b64decode(transfer.read_bytes(), validate=True)
+            finally:
+                transfer.unlink(missing_ok=True)
+            if len(data) > 5 * 1024 * 1024:
+                raise SystemExit("Image exceeds 5 MiB")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("xb") as out:
+                out.write(data)
+            print(json.dumps({"protocol": 1, "image": {"num": int(meta["num"]), "filename": filename,
+                "relPath": f"refs/{filename}", "absPath": str(path),
+                "previewPath": os.path.relpath(path, APP_HOME).replace(os.sep, "/")}}))
+            return
+        if args.action == "image-remove":
+            if any(im.get("filename") == filename for card in board["cards"] for im in card.get("images", []) if isinstance(im, dict)):
+                raise SystemExit("Image is still referenced")
+            path.unlink(missing_ok=True)
+            print('{"protocol": 1}')
+            return
+    if args.action == "image":
+        card = find_card(board, args.revision or "")
+        if not card:
+            raise SystemExit("Invalid image")
+        if not any(im.get("filename") == filename for im in card.get("images", []) if isinstance(im, dict)):
+            raise SystemExit("Image is not attached to the card")
+        if not path.is_file() or path.stat().st_size > 5 * 1024 * 1024:
+            raise SystemExit("Image missing or larger than 5 MiB")
+        print(json.dumps({"protocol": 1, "data": base64.b64encode(path.read_bytes()).decode("ascii")}))
+        return
+    path = board_path(args.space_id)
+    raw = path.read_bytes() if path.exists() else None
+    revision = hashlib.sha256(raw).hexdigest() if raw is not None else "missing"
+    if args.action == "get":
+        print(json.dumps({"protocol": 1, "revision": revision, "appHome": display_path(APP_HOME),
+                          "board": load_board(space)}, ensure_ascii=False))
+        return
+    if args.revision != revision:
+        print(json.dumps({"protocol": 1, "error": "conflict", "revision": revision}))
+        return
+    if args.payload is None:
+        raise SystemExit("Missing board payload")
+    board = json.loads(args.payload)
+    if not isinstance(board, dict) or any(not isinstance(board.get(k), list) for k in ("cards", "edges", "frames")):
+        raise SystemExit("Invalid board")
+    slug = board.get("spaceSlug")
+    if not isinstance(slug, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", slug):
+        raise SystemExit("Invalid board slug")
+    for card in board["cards"]:
+        if not isinstance(card, dict) or not re.fullmatch(r"C-\d+", str(card.get("code", ""))):
+            raise SystemExit("Invalid card code")
+    old_board = load_board(space)
+    if raw is not None and board["spaceSlug"] != old_board["spaceSlug"]:
+        raise SystemExit("Cannot change an existing board's slug")
+    board["spaceId"] = space["id"]
+    board["spaceName"] = space["name"]
+    # Avoid overwriting a pending external Markdown edit when only the board's
+    # viewport or an unrelated card changed.
+    old_cards = {c.get("id"): c for c in old_board["cards"]}
+    relations_changed = old_board.get("edges") != board.get("edges")
+    def represented(card):
+        return {key: value for key, value in card.items() if key not in {"x", "y", "z"}}
+    touched = [card for card in board["cards"] if relations_changed
+               or card.get("id") not in old_cards
+               or represented(card) != represented(old_cards[card.get("id")])]
+    def markdown_fields(card):
+        return (card.get("type"), card.get("status"), card.get("priority") or "med",
+                bool(card.get("archived")), card.get("title") or "Untitled",
+                (card.get("body") or "").rstrip(), (card.get("agent") or {}).get("terminal"))
+    for card in touched:
+        previous = old_cards.get(card.get("id"))
+        if previous is None:
+            continue
+        pending = copy.deepcopy(previous)
+        import_markdown_edits(old_board, pending, {})
+        before, external, proposed = map(markdown_fields, (previous, pending, card))
+        if any(old != edited and new != edited for old, edited, new in zip(before, external, proposed)):
+            print(json.dumps({"protocol": 1, "error": "markdown_conflict", "card": card["code"]}))
+            return
+    save_board_and_cards(board, space, touched)
+    retained = {c["code"] for c in board["cards"]}
+    for card in old_board["cards"]:
+        if card.get("code") not in retained:
+            card_md_path(old_board, card).unlink(missing_ok=True)
+    revision = hashlib.sha256(path.read_bytes()).hexdigest()
+    print(json.dumps({"protocol": 1, "revision": revision}))
+
+
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
-    args.func(args)
+    # Serialize CLI read-modify-write operations with remote panel commits.
+    lock_path = APP_HOME / "data" / "canvas" / ".lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+") as lock:
+        if fcntl is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        else:
+            lock.seek(0)
+            if not lock.read(1):
+                lock.write("0")
+                lock.flush()
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        args.func(args)
 
 
 if __name__ == "__main__":

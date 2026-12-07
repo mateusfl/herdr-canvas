@@ -33,6 +33,7 @@ import {
   loopEdges,
   hasDepPath,
   loadBoard,
+  refreshRemoteBoard,
   saveBoard,
   reloadBoardIfExternalChange,
   updateCard,
@@ -289,19 +290,19 @@ class EdgeFlowLayer extends View {
     cx.spawn(async (cx) => {
       while (this.alive) {
         const st = FLOW_CHANNELS.get(this.flowKey);
-        if (st?.pulses.length) {
+        if (!st) return;
+        if (st.pulses.length) {
           const now = Date.now();
           st.pulses = st.pulses.filter((pulse) => isPulseLive(pulse, now));
           if (!st.pulses.length && !st.edges.length) st.active = false;
         }
-        if (!st || !st.active || st.paused || appWindow()?.visible === false) {
+        if (!st.active || st.paused || appWindow()?.visible === false) {
           if (this.hasPainted) {
             this.hasPainted = false;
             cx.notify();
           }
           await new Promise((resolve) => {
-            if (st) st.wake = resolve;
-            else resolve();
+            st.wake = resolve;
           });
           const cur = FLOW_CHANNELS.get(this.flowKey);
           if (cur) cur.wake = null;
@@ -454,6 +455,19 @@ export default class Canvas extends View {
       });
     }
     this.startBoardsWatch(cx);
+    this.remotePollTimer = cx.timer.every(3000, (cx) => {
+      if (!this.alive || this.remotePollInFlight) return;
+      const space = spaces().find((s) => s.id === this.spaceId);
+      if (!space?.machine) return;
+      this.remotePollInFlight = true;
+      cx.spawn(async (cx) => {
+        try {
+          if (await refreshRemoteBoard(space)) cx.notify();
+        } finally {
+          this.remotePollInFlight = false;
+        }
+      });
+    });
     this.startStoreListener(cx);
     if (this.isDetached) {
       this.startMainSpaceSync(cx);
@@ -494,6 +508,8 @@ export default class Canvas extends View {
     this.mainSyncTimer = null;
     this.popoutStatusTimer?.cancel?.();
     this.popoutStatusTimer = null;
+    this.remotePollTimer?.cancel?.();
+    this.remotePollTimer = null;
     this.stopWatch();
     this.stopBoardsWatch();
     this.titleInput?.release();
@@ -795,6 +811,7 @@ export default class Canvas extends View {
 
   startWatch(space, board, cx) {
     if (checking() || !board) return;
+    if (space.machine) return;
     const dir = cardDirForBoard(board);
     this.stopWatch();
     const watch = { dir, spaceId: space.id };
@@ -1785,7 +1802,8 @@ export default class Canvas extends View {
 
   // `info` is the live terminal entry for the card's agent, or undefined once it is gone.
   renderAgentPill(card, space, t, info, compact, sc, fs) {
-    const addr = card.agent.terminal;
+    const stored = card.agent.terminal;
+    const addr = space?.machine && !stored.includes("/") ? `${space.machine}/${stored}` : stored;
     const state = !info ? "offline" : info.status === "blocked" || info.status === "working" ? info.status : "live";
     const label = info?.label ?? addr;
     const style = {
@@ -1880,7 +1898,8 @@ export default class Canvas extends View {
       !isDoing && (isUpstream || impact?.downstream.has(card.id))
         ? withAlpha(isUpstream && !isDone ? t.working : t.accent, "80")
         : null;
-    const agentAddr = card.agent?.terminal ?? null;
+    const storedAddr = card.agent?.terminal ?? null;
+    const agentAddr = storedAddr && space?.machine && !storedAddr.includes("/") ? `${space.machine}/${storedAddr}` : storedAddr;
     const agentInfo = agentAddr ? liveAgents?.get(agentAddr) : undefined;
     const isAgentBlocked = agentInfo?.status === "blocked";
     const checks = graphIndex.checklistByCardId.get(card.id) ?? null;
