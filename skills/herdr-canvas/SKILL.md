@@ -48,23 +48,23 @@ herdr-canvas add \
   --type feature \
   --status doing \
   --priority high \
-  --frame "Fase 1: API" \
-  --title "Definir contrato da API" \
-  --body "Schema OpenAPI e endpoints base.\n- [x] Rotas\n- [ ] Validação"
+  --frame "Phase 1: API" \
+  --title "Define API contract" \
+  --body "OpenAPI schema and base endpoints.\n- [x] Routes\n- [ ] Validation"
 
 # Parallel dependent cards (automatically connects C-01 -> new card and places to the right)
-herdr-canvas add --space <space-id> --type task --after C-01 --frame "Fase 1: API" \
-  --title "Implementar backend" \
-  --body "Handlers e persistência."
+herdr-canvas add --space <space-id> --type task --after C-01 --frame "Phase 1: API" \
+  --title "Implement backend" \
+  --body "Handlers and persistence."
 
-herdr-canvas add --space <space-id> --type task --after C-01 --frame "Fase 1: API" \
-  --title "Implementar frontend" \
-  --body "Tela e integração HTTP."
+herdr-canvas add --space <space-id> --type task --after C-01 --frame "Phase 1: API" \
+  --title "Implement frontend" \
+  --body "Screen and HTTP integration."
 
 # Quality gate / validation card waiting on BOTH parallel branches
-herdr-canvas add --space <space-id> --type check --after C-02 --after C-03 --frame "Fase 1: API" \
-  --title "Gate QA + E2E" \
-  --body "Validar fluxo completo integrado.\n- [ ] Lint e typecheck\n- [ ] Testes E2E"
+herdr-canvas add --space <space-id> --type check --after C-02 --after C-03 --frame "Phase 1: API" \
+  --title "QA + E2E Gate" \
+  --body "Validate full integrated flow.\n- [ ] Lint and typecheck\n- [ ] E2E tests"
 ```
 
 Valid values:
@@ -83,12 +83,12 @@ herdr-canvas disconnect C-01 C-02 --space <space-id>
 herdr-canvas disconnect C-02 --all --space <space-id>
 
 # Create/update a loop back-edge from gate -> entry (default max_iterations: 5)
-herdr-canvas loop C-04 C-02 --until "Testes E2E e lint verdes" --max 5 --space <space-id>
+herdr-canvas loop C-04 C-02 --until "E2E tests and lint pass" --max 5 --space <space-id>
 # On failed check: increments iteration, appends log at bottom of .md, reopens cycle cards to todo
-herdr-canvas loop-retry C-04 --reason "Falhou teste de contrato" --space <space-id>
+herdr-canvas loop-retry C-04 --reason "Contract test failed" --space <space-id>
 # Selective reopen (keeps passing parallel branches done; gate is always reopened):
-herdr-canvas loop-retry C-04 --reopen C-02 --reason "Ajuste pontual no backend" --space <space-id>
-herdr-canvas loop-retry C-04 --only-gate --reason "Reexecutar apenas o gate" --space <space-id>
+herdr-canvas loop-retry C-04 --reopen C-02 --reason "Targeted backend fix" --space <space-id>
+herdr-canvas loop-retry C-04 --only-gate --reason "Re-run gate only" --space <space-id>
 # On passed check: marks gate done and satisfies the loop
 herdr-canvas loop-pass C-04 --space <space-id>
 ```
@@ -109,14 +109,14 @@ are removed automatically.
 
 ```bash
 # Group existing cards into a named frame (colors: accent, blue, green, purple, cyan, red)
-herdr-canvas frame C-01 C-02 C-03 C-04 --title "Fase 1: API" --color blue --space <space-id>
+herdr-canvas frame C-01 C-02 C-03 C-04 --title "Phase 1: API" --color blue --space <space-id>
 # List frames in the space
 herdr-canvas frames --space <space-id>
 # Rename, recolor, add/remove cards, or replace members
-herdr-canvas frame-update "Fase 1: API" --color green --add C-05 --space <space-id>
-herdr-canvas frame-update "Fase 1: API" --remove C-05 --space <space-id>
+herdr-canvas frame-update "Phase 1: API" --color green --add C-05 --space <space-id>
+herdr-canvas frame-update "Phase 1: API" --remove C-05 --space <space-id>
 # Ungroup a frame without deleting its cards
-herdr-canvas unframe "Fase 1: API" --space <space-id>
+herdr-canvas unframe "Phase 1: API" --space <space-id>
 ```
 
 You can also pass `--frame "<title>"` directly on `herdr-canvas add` to append
@@ -126,8 +126,8 @@ new cards to an existing frame (or create it automatically on the first card).
 
 ```bash
 herdr-canvas update C-01 --space <space-id> --status doing
-herdr-canvas update C-01 --space <space-id> --check "Validação"
-herdr-canvas update C-01 --space <space-id> --append "Concluído." --status done
+herdr-canvas update C-01 --space <space-id> --check "Validation"
+herdr-canvas update C-01 --space <space-id> --append "Done." --status done
 herdr-canvas attach-image C-01 /path/to/shot1.png /path/to/shot2.png --mention --space <space-id>
 ```
 
@@ -158,8 +158,8 @@ herdr-canvas arrange --space <space-id> --group-by frame   # one lane per named 
 herdr-canvas arrange --space <space-id> --group-by status
 herdr-canvas arrange --space <space-id> --group-by type
 herdr-canvas arrange --space <space-id>                    # auto: deps if edges exist, else grid
-herdr-canvas archive C-01 C-02 --space <space-id>          # hide completed cards into Arquivados
-herdr-canvas unarchive C-01 --space <space-id>             # restore from Arquivados
+herdr-canvas archive C-01 C-02 --space <space-id>          # hide completed cards into Archived (Arquivados)
+herdr-canvas unarchive C-01 --space <space-id>             # restore from Archived (Arquivados)
 herdr-canvas list --space <space-id> --archived            # list archived cards
 herdr-canvas delete C-03 --space <space-id>
 ```
@@ -188,7 +188,7 @@ over flat card dumps:
 6. **Keep cards scannable**: concise title (<= 60 chars), brief body, and
    `- [ ]` checklists for multi-step cards so progress shows as `☑ done/total`.
 
-## Mandatory Card Directives (Qualidade embutida no fluxo)
+## Mandatory Card Directives (Built-in Quality Gates)
 
 Embed quality protocols directly into card bodies during planning so every
 implementing or reviewing agent follows them automatically (not as an
@@ -198,14 +198,14 @@ afterthought):
    blockquote in the card body:
 
    ```markdown
-   > **Paridade visual obrigatória:** leia e siga `~/.agents/skills/ui-visual-parity/SKILL.md` antes de implementar e durante o QA (extração por estados, controles sem vazamento de estilo padrão, varredura de irmãos e checklist das 5 dimensões).
+   > **Mandatory visual parity:** read and follow `~/.agents/skills/ui-visual-parity/SKILL.md` before implementing and during QA (state-by-state extraction, controls without default style bleed, sibling sweep, and the 5-dimension checklist).
    ```
 
 2. **Cards with Backend / API / Test changes (`feature` / `task` / `fix`):**
    MUST include this blockquote in the card body:
 
    ```markdown
-   > **Disciplina de arquitetura backend e testes obrigatória:** leia e siga `~/.agents/skills/backend-architecture-discipline/SKILL.md` antes de implementar e durante a revisão (camadas limpas sem monolitos/ciclos, invariantes de segurança/escopo, disciplina de dados/concorrência, higiene de API e auditoria `prune-tests`).
+   > **Mandatory backend architecture and test discipline:** read and follow `~/.agents/skills/backend-architecture-discipline/SKILL.md` before implementing and during review (clean layers without monoliths/cycles, security/scope invariants, data/concurrency discipline, API hygiene, and `prune-tests` audit).
    ```
 
    *(Full-stack cards touching both UI and backend MUST include both
@@ -244,4 +244,4 @@ afterthought):
    - Only run `herdr-canvas loop-pass <GATE>` once the `--until` condition and all applicable quality gate dimensions (UI 5-dimension parity and/or backend architecture + `prune-tests` audit) have actually been verified.
 5. **Keep boards fresh**: when past deliveries are completely finished and no
    longer needed on the active canvas, offer or use `herdr-canvas archive` to
-   move them into `Arquivados`.
+   move them into Archived (`Arquivados`).

@@ -1,6 +1,6 @@
 # Herdr Canvas
 
-Painel espacial 2D de tarefas, fluxos de dependência e loops cíclicos para o **Herdr**, integrado com CLI (`herdr-canvas`) e skill pronta para agentes de IA (Claude Code, Codex, Antigravity/Gemini).
+Painel espacial 2D de tarefas, fluxos de dependência e loops cíclicos para o **Herdr**, integrado com CLI (`herdr-canvas`) e pacote de skills prontas para agentes de IA (Claude Code, Codex, Antigravity/Gemini).
 
 ## Recursos
 
@@ -12,7 +12,7 @@ Painel espacial 2D de tarefas, fluxos de dependência e loops cíclicos para o *
 - **Zoom & Fit-to-View**: `Ctrl+Scroll`, pinça, controles flutuantes (`−`, `100%`, `+`, `Fit`) e atalhos `+`, `-`, `0`, `F`.
 - **Multi-seleção & Arquivamento**: `Shift+clique` para selecionar vários cards, mover em grupo, arquivar/restaurar ou remover; filtro dedicado **`Arquivados`**.
 - **Imagens com `Ctrl+V`**: cole screenshots direto na descrição para inserir `[imagem N]` com preview abaixo, salvando tudo localmente em `~/.config/herdr-app/data/canvas/cards/<space>/refs/` (sem sujar o repositório do projeto).
-- **Bridge direta para terminais/agentes**: arraste um card (botão direito) ou o botão **`Skill`** para qualquer terminal do Herdr para colar a referência automaticamente.
+- **Bridge direta para terminais/agentes & dropdown de Skills**: arraste um card (botão direito) ou o botão **`Skill`** para qualquer terminal do Herdr para colar a referência automaticamente; clicar em **`Skill`** abre o menu com a skill geral (`herdr-canvas`) e as skills complementares de frontend (`ui-visual-parity`) e backend (`backend-architecture-discipline`) — clique para copiar, `Shift+clique` para colar no terminal ou use o ícone de pasta para abrir no gerenciador de arquivos.
 - **Vínculo ao vivo card ↔ agente**: ao receber um card (por arraste ou `herdr-canvas assign`), o terminal fica vinculado a ele. Um pill mostra o estado ao vivo (`working`, precisando de você em vermelho pulsante, conectado ou encerrado); o clique foca o terminal, ou desvincula se ele já encerrou.
 
 ## Instalação (1 comando)
@@ -37,10 +37,16 @@ cd herdr-canvas
 ### O que o instalador faz
 
 1. Instala o mod em `~/.config/herdr-app/mods/canvas/`.
-2. Instala a skill e a CLI em `~/.agents/skills/herdr-canvas/` e cria o comando `~/.local/bin/herdr-canvas`.
-3. Registra o symlink da skill em `~/.claude/skills/`, `~/.codex/skills/` e `~/.gemini/skills/` (para os agentes que você tiver instalados).
+2. Instala a CLI (`herdr-canvas`) e todas as skills do pacote (`herdr-canvas`, `ui-visual-parity` e `backend-architecture-discipline`) em `~/.agents/skills/` e cria o comando `~/.local/bin/herdr-canvas`.
+3. Registra os symlinks de todas as skills em `~/.claude/skills/`, `~/.codex/skills/` e `~/.gemini/skills/` (para os agentes que você tiver instalados).
 4. Cria um layout clonado não-destrutivo (`main-canvas`) com o botão **Canvas** na barra superior e destaque de drop nos cabeçalhos dos painéis — sem alterar arquivos shipados do Herdr.
 5. Executa `herdr-app check` para validar o carregamento.
+
+### Skills incluídas no pacote (`skills/`)
+
+- **`herdr-canvas`** (`skills/herdr-canvas/SKILL.md`): skill geral do Canvas — CLI, modelagem de grafos, loops de validação, frames, vínculo com terminais e diretivas obrigatórias de qualidade nos cards.
+- **`ui-visual-parity`** (`skills/ui-visual-parity/SKILL.md`): protocolo de paridade visual e QA diferencial de UI (contrato visual por estados, primitivos de formulário, varredura de irmãos e checklist em 5 dimensões).
+- **`backend-architecture-discipline`** (`skills/backend-architecture-discipline/SKILL.md`): protocolo de arquitetura limpa de backend, isolamento de escopo/segurança, disciplina de dados/concorrência, higiene de API e auditoria `prune-tests`.
 
 ### Requisitos
 

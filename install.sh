@@ -47,7 +47,7 @@ if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fi
 
-if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/mod/main.js" && -f "$SCRIPT_DIR/skill/scripts/canvas_cli.py" ]]; then
+if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/mod/main.js" && -f "$SCRIPT_DIR/skills/herdr-canvas/scripts/canvas_cli.py" ]]; then
   SRC_DIR="$SCRIPT_DIR"
 else
   command -v git >/dev/null 2>&1 || { echo "Error: git is required for remote install." >&2; exit 1; }
@@ -77,39 +77,65 @@ if [[ -f "$HERDR_APP_HOME/gpui-kit.d.ts" && ! -e "$TARGET_MOD/gpui-kit.d.ts" ]];
 fi
 ok "Installed mod files into $TARGET_MOD"
 
-info "Installing herdr-canvas CLI and Agent Skill"
+info "Installing herdr-canvas CLI and Agent Skills"
 mkdir -p "$AGENTS_SKILLS_DIR" "$BIN_DIR"
-TARGET_SKILL="$AGENTS_SKILLS_DIR/herdr-canvas"
 
-if [[ "$LINK_MODE" -eq 1 ]]; then
-  if [[ -L "$TARGET_SKILL" ]]; then
-    rm "$TARGET_SKILL"
-  elif [[ -d "$TARGET_SKILL" ]]; then
-    rm -rf "$TARGET_SKILL"
-  fi
-  ln -s "$SRC_DIR/skill" "$TARGET_SKILL"
-  ok "Symlinked skill -> $SRC_DIR/skill"
-else
-  if [[ -L "$TARGET_SKILL" ]]; then
-    rm "$TARGET_SKILL"
-  fi
-  mkdir -p "$TARGET_SKILL/scripts"
-  cp "$SRC_DIR/skill/SKILL.md" "$TARGET_SKILL/SKILL.md"
-  cp "$SRC_DIR/skill/scripts/canvas_cli.py" "$TARGET_SKILL/scripts/canvas_cli.py"
-  chmod +x "$TARGET_SKILL/scripts/canvas_cli.py"
-  ok "Installed skill into $TARGET_SKILL"
+SKILL_SLUGS=()
+if [[ -f "$SRC_DIR/skills/herdr-canvas/SKILL.md" ]]; then
+  SKILL_SLUGS+=("herdr-canvas")
+fi
+for skill_dir in "$SRC_DIR"/skills/*; do
+  [[ -d "$skill_dir" && -f "$skill_dir/SKILL.md" ]] || continue
+  slug="$(basename "$skill_dir")"
+  [[ "$slug" == "herdr-canvas" ]] && continue
+  SKILL_SLUGS+=("$slug")
+done
+
+if [[ "${#SKILL_SLUGS[@]}" -eq 0 ]]; then
+  echo "Error: no skills found under $SRC_DIR/skills." >&2
+  exit 1
 fi
 
-ln -sfn "$TARGET_SKILL/scripts/canvas_cli.py" "$BIN_DIR/herdr-canvas"
-chmod +x "$TARGET_SKILL/scripts/canvas_cli.py"
+for slug in "${SKILL_SLUGS[@]}"; do
+  skill_src="$SRC_DIR/skills/$slug"
+  target_skill="$AGENTS_SKILLS_DIR/$slug"
+
+  if [[ -L "$target_skill" ]]; then
+    rm "$target_skill"
+  elif [[ -e "$target_skill" ]]; then
+    rm -rf "$target_skill"
+  fi
+
+  if [[ "$LINK_MODE" -eq 1 ]]; then
+    ln -s "$skill_src" "$target_skill"
+    ok "Symlinked skill '$slug' -> $skill_src"
+  else
+    cp -R "$skill_src" "$target_skill"
+    find "$target_skill" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
+    find "$target_skill" -name "*.py[cod]" -type f -delete 2>/dev/null || true
+    ok "Installed skill '$slug' into $target_skill"
+  fi
+done
+
+PRIMARY_SKILL="$AGENTS_SKILLS_DIR/herdr-canvas"
+chmod +x "$PRIMARY_SKILL/scripts/canvas_cli.py"
+ln -sfn "$PRIMARY_SKILL/scripts/canvas_cli.py" "$BIN_DIR/herdr-canvas"
 ok "Linked CLI -> $BIN_DIR/herdr-canvas"
 
-# Link skill into installed agent roots (~/.claude, ~/.codex, ~/.gemini) if present.
+# Link all bundled skills into installed agent roots (~/.claude, ~/.codex, ~/.gemini) if present.
 for agent_root in "$HOME/.claude" "$HOME/.codex" "$HOME/.gemini"; do
   if [[ -d "$agent_root" ]]; then
     mkdir -p "$agent_root/skills"
-    ln -sfn "$TARGET_SKILL" "$agent_root/skills/herdr-canvas"
-    ok "Linked skill in $agent_root/skills/herdr-canvas"
+    for slug in "${SKILL_SLUGS[@]}"; do
+      link_path="$agent_root/skills/$slug"
+      if [[ -L "$link_path" ]]; then
+        rm "$link_path"
+      elif [[ -e "$link_path" ]]; then
+        rm -rf "$link_path"
+      fi
+      ln -s "$AGENTS_SKILLS_DIR/$slug" "$link_path"
+    done
+    ok "Linked ${#SKILL_SLUGS[@]} skills in $agent_root/skills (${SKILL_SLUGS[*]})"
   fi
 done
 
