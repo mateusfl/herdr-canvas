@@ -478,15 +478,35 @@ async function localBridge(space, action, extra = []) {
   return reply;
 }
 
+function makeTransferToken() {
+  let token = Date.now().toString(36);
+  while (token.length < 24) {
+    token += Math.random().toString(36).slice(2);
+  }
+  return token.slice(0, 48);
+}
+
 async function commitRemoteBoard(space, revision, snapshot, bridge = remoteBridge) {
   if (encodeURIComponent(snapshot).length <= 100000) {
     return bridge(space, "put", [revision, snapshot]);
+  }
+  if (bridge === localBridge) {
+    const token = makeTransferToken();
+    const stagingDir = `${getPrimaryAppHome()}/data/canvas/staging`;
+    const stagingFile = `${stagingDir}/${token}`;
+    await ensureCanvasDir(stagingDir);
+    await writeCanvasTextFile(stagingFile, snapshot);
+    try {
+      return await localBridge(space, "put", [revision, `@${token}`]);
+    } finally {
+      await unlinkCanvasFile(stagingFile).catch(() => {});
+    }
   }
   return stageRemoteString(space, snapshot, (token) => bridge(space, "put", [revision, `@${token}`]), bridge);
 }
 
 async function stageRemoteString(space, data, consume, bridge = remoteBridge) {
-  const token = `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
+  const token = makeTransferToken();
   await bridge(space, "begin", [token]);
   try {
     let part = "";
@@ -650,11 +670,12 @@ export async function ensureImagePreview(board, img) {
     const space = spaces().find((s) => s.id === board.spaceId);
     const card = board.cards?.find((c) => (c.images ?? []).some((i) => i.filename === img?.filename));
     if (!space || !card || !/^[a-zA-Z0-9_.-]+$/.test(img?.filename || "")) return null;
+    let tmp = null;
     try {
       const result = await remoteBridge(space, "image", [card.code, img.filename]);
       const rel = `data/canvas/remote-previews/${encodeURIComponent(space.id)}/${img.filename}`;
       const target = `${getPrimaryAppHome()}/${rel}`;
-      const tmp = `${target}.${Math.random().toString(36).slice(2)}.base64`;
+      tmp = `${target}.${Math.random().toString(36).slice(2)}.base64`;
       await ensureCanvasDir(target.slice(0, target.lastIndexOf("/")));
       await writeCanvasTextFile(tmp, result.data);
       const saved = await exec("python3", [canvasImagesScriptPath(), "decode", tmp, target], { timeout: 10000 });
@@ -662,6 +683,7 @@ export async function ensureImagePreview(board, img) {
       await mirrorDetachedPreview(rel);
       return rel;
     } catch {
+      if (tmp) await unlinkCanvasFile(tmp).catch(() => {});
       return null;
     }
   }
@@ -1327,6 +1349,13 @@ export async function saveBoard(board, space) {
       if (reply.error || !reply.revision) throw new Error("A gravação não foi confirmada pelo Canvas.");
       st.remoteRevisions.set(space.id, reply.revision);
       st.remoteObjectRevisions.set(board, reply.revision);
+      if (!isRemote) {
+        const target = boardFilePath(space.id);
+        const savedText = await readTextFile(target).catch(() => fs.readFile(target, "utf8").catch(() => null));
+        if (savedText !== null) {
+          (st.lastSelfBoardText ??= new Map()).set(space.id, savedText);
+        }
+      }
       bumpCanvasRev();
     });
     st.remotePending.set(space.id, pending);
@@ -1351,10 +1380,17 @@ export async function saveBoard(board, space) {
 export async function reloadBoardIfExternalChange(space, changedPaths) {
   if (!space?.id || checking()) return false;
   const st = storeState();
+  if (st.remotePending?.has(space.id)) return false;
   const target = boardFilePath(space.id);
   const root = boardsDir();
   const relevant = (changedPaths ?? []).some((p) => p === target || p === root);
   if (!relevant) return false;
+  const cachedSelfText = st.lastSelfBoardText?.get(space.id);
+  if (cachedSelfText !== undefined) {
+    const diskText = await readTextFile(target).catch(() => fs.readFile(target, "utf8").catch(() => null));
+    if (diskText === cachedSelfText) return false;
+    st.lastSelfBoardText.delete(space.id);
+  }
   const before = st.remoteRevisions?.get(space.id);
   await loadBoard(space);
   return before !== st.remoteRevisions?.get(space.id);
@@ -1370,6 +1406,17 @@ export async function removeCardMarkdown(board, card) {
   // Removed by the bridge together with the board update.
 }
 
+function cardDiffersFromMarkdown(card, parsed) {
+  if (parsed.type && parsed.type !== card.type) return true;
+  if (parsed.status && parsed.status !== card.status) return true;
+  if (parsed.priority && parsed.priority !== card.priority) return true;
+  if (typeof parsed.archived === "boolean" && parsed.archived !== Boolean(card.archived)) return true;
+  if (parsed.title && parsed.title !== card.title) return true;
+  if (parsed.agent && parsed.agent !== card.agent?.terminal) return true;
+  if (typeof parsed.body === "string" && parsed.body !== (card.body ?? "")) return true;
+  return false;
+}
+
 export async function syncExternalMarkdownChanges(board, space, changedPaths) {
   if (!board || !space?.id || checking()) return false;
   const st = storeState();
@@ -1383,37 +1430,49 @@ export async function syncExternalMarkdownChanges(board, space, changedPaths) {
   });
   if (!relevant.length) return false;
 
-  // Reload latest board JSON from disk first so CLI writes (edges/loops/positions) are never overwritten.
-  const latest = (await loadBoard(space)) ?? board;
-  let updated = false;
+  // Read and diff changed Markdown files in JS first so self-writes never spawn a redundant bridge call.
+  const liveBoard = st.boards.get(space.id) ?? board;
+  const parsedEdits = [];
   for (const path of relevant) {
     const match = /\/(C-\d+)\.md$/.exec(path);
     if (!match) continue;
     const code = match[1];
-    const card = latest.cards.find((c) => c.code === code);
+    const card = liveBoard.cards.find((c) => c.code === code);
     if (!card) continue;
     try {
-      const text = await fs.readFile(path, "utf8");
+      const text = await readTextFile(path).catch(() => fs.readFile(path, "utf8"));
+      if (text === null) continue;
       const parsed = parseCardMarkdown(text);
-      if (!parsed) continue;
-      let changed = false;
-      if (parsed.type && parsed.type !== card.type) { card.type = parsed.type; changed = true; }
-      if (parsed.status && parsed.status !== card.status) { card.status = parsed.status; changed = true; }
-      if (parsed.priority && parsed.priority !== card.priority) { card.priority = parsed.priority; changed = true; }
-      if (typeof parsed.archived === "boolean" && parsed.archived !== Boolean(card.archived)) {
-        card.archived = parsed.archived;
-        card.archivedAt = parsed.archived ? new Date().toISOString() : null;
-        changed = true;
-      }
-      if (parsed.title && parsed.title !== card.title) { card.title = parsed.title; changed = true; }
-      if (parsed.agent && parsed.agent !== card.agent?.terminal) { card.agent = makeCardAgent(parsed.agent); changed = true; }
-      if (typeof parsed.body === "string" && parsed.body !== (card.body ?? "")) { card.body = parsed.body; changed = true; }
-      if (changed) {
-        card.updatedAt = new Date().toISOString();
-        updated = true;
+      if (parsed && cardDiffersFromMarkdown(card, parsed)) {
+        parsedEdits.push({ code, parsed });
       }
     } catch {
       // Ignore transient read errors during external writes.
+    }
+  }
+  if (!parsedEdits.length) return false;
+
+  // Reload latest board JSON from disk first so CLI writes (edges/loops/positions) are never overwritten.
+  const latest = (await loadBoard(space)) ?? liveBoard;
+  let updated = false;
+  for (const { code, parsed } of parsedEdits) {
+    const card = latest.cards.find((c) => c.code === code);
+    if (!card) continue;
+    let changed = false;
+    if (parsed.type && parsed.type !== card.type) { card.type = parsed.type; changed = true; }
+    if (parsed.status && parsed.status !== card.status) { card.status = parsed.status; changed = true; }
+    if (parsed.priority && parsed.priority !== card.priority) { card.priority = parsed.priority; changed = true; }
+    if (typeof parsed.archived === "boolean" && parsed.archived !== Boolean(card.archived)) {
+      card.archived = parsed.archived;
+      card.archivedAt = parsed.archived ? new Date().toISOString() : null;
+      changed = true;
+    }
+    if (parsed.title && parsed.title !== card.title) { card.title = parsed.title; changed = true; }
+    if (parsed.agent && parsed.agent !== card.agent?.terminal) { card.agent = makeCardAgent(parsed.agent); changed = true; }
+    if (typeof parsed.body === "string" && parsed.body !== (card.body ?? "")) { card.body = parsed.body; changed = true; }
+    if (changed) {
+      card.updatedAt = new Date().toISOString();
+      updated = true;
     }
   }
   if (updated) {

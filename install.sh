@@ -53,9 +53,19 @@ command -v python3 >/dev/null 2>&1 || { echo "Error: python3 is required." >&2; 
 # A desktop install can be upgraded with its window closed. A server with hc
 # but no herdr-app is headless even when the shell exports a display; a remote
 # shell can also have herdr-app installed without an active graphical session.
+# On macOS (Darwin), local shells do not export DISPLAY/WAYLAND_DISPLAY, so
+# treat local macOS sessions as desktop unless running over SSH without a socket.
 if [[ "$INSTALL_MODE" == auto ]]; then
   if command -v hc >/dev/null 2>&1; then
-    if ! command -v herdr-app >/dev/null 2>&1 || { [[ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] && [[ ! -S "$HERDR_APP_HOME/herdr-app.sock" ]]; }; then
+    if ! command -v herdr-app >/dev/null 2>&1; then
+      INSTALL_MODE=headless
+    elif [[ "$(uname -s)" == Darwin ]]; then
+      if [[ -n "${SSH_CONNECTION:-}${SSH_TTY:-}" && ! -S "$HERDR_APP_HOME/herdr-app.sock" ]]; then
+        INSTALL_MODE=headless
+      else
+        INSTALL_MODE=desktop
+      fi
+    elif [[ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" && ! -S "$HERDR_APP_HOME/herdr-app.sock" ]]; then
       INSTALL_MODE=headless
     else
       INSTALL_MODE=desktop
